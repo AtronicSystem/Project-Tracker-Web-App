@@ -1,9 +1,12 @@
 -- =====================================================================
 -- ELV Project Tracker — Tasks (assign work to team members with a deadline)
 -- Run this whole file once in Supabase: SQL Editor → New query → Run.
--- Safe to run again. It only ADDS the tasks tables and functions; the one
--- existing function it replaces is clean_levels(), so the new "Tasks"
--- access area is kept when an admin saves someone's access.
+-- Safe to run again. It ADDS the tasks tables and functions, and replaces
+-- two existing functions so they know about the new "Tasks" access area:
+--   clean_levels()  keeps the Tasks setting when an admin saves access
+--   is_member()     lets someone whose only access is Tasks open the project
+-- Both are the live versions from schema.sql with 'tasks' added.
+-- It also closes a gap: log_act() could be called from the website.
 -- =====================================================================
 
 create table if not exists public.tasks(
@@ -39,15 +42,26 @@ create index if not exists task_notes_task on public.task_notes(task_id, at);
 alter table public.tasks enable row level security;
 alter table public.task_notes enable row level security;
 
--- ---------- access: keep the new "tasks" area when access is saved ----------
--- Areas the app offers: see CATS in app.js. RA bill and Tasks have no "Needs approval" option.
+-- ---------- access: the new "tasks" area (same as schema.sql) ----------
+-- Tasks has no "Needs approval" option, so it is stored as "Only see".
 create or replace function public.clean_levels(lv jsonb) returns jsonb
 language sql immutable as $$
   select coalesce(jsonb_object_agg(c,
-    case when lv->>c = 'request' and c in ('rabill','tasks') then 'none'
+    case when c = 'tasks' and lv->>c = 'request' then 'none'
          when lv->>c in ('edit','request','none','hide') then lv->>c
          else 'hide' end), '{}'::jsonb)
   from unnest(array['data','status','delivery','install','testing','commission','handover','billing','docs','requirements','rabill','tasks']) c $$;
+
+create or replace function public.is_member(pid uuid) returns boolean
+language plpgsql stable security definer set search_path = public as $$
+declare c text;
+begin
+  if is_admin() then return true; end if;
+  foreach c in array array['data','status','delivery','install','testing','commission','handover','billing','docs','requirements','rabill','tasks'] loop
+    if lvl(pid, c) <> 'hide' then return true; end if;
+  end loop;
+  return false;
+end $$;
 
 -- ---------- helpers ----------
 -- may manage (create, assign, edit, cancel) tasks on this project
@@ -60,17 +74,22 @@ language sql stable security definer set search_path = public as $$
   select auth.uid() is not null and is_member(t.project_id)
      and (lvl(t.project_id, 'tasks') in ('admin','edit','none') or t.assignee = me_email() or t.created_by = auth.uid()) $$;
 
--- people a task can be assigned to: everyone on the project's Access list, plus admins
+-- people a task can be assigned to: everyone on the project's Access list who can open the project, plus admins.
+-- Only people who manage tasks get the list.
 create or replace function public.task_team(pid uuid) returns jsonb
 language sql stable security definer set search_path = public as $$
-  select coalesce(jsonb_agg(jsonb_build_object('email', e.email, 'name', coalesce(nullif(pr.name,''), ''), 'admin', e.adm, 'signedUp', pr.id is not null)
-                            order by lower(coalesce(nullif(pr.name,''), e.email))), '[]'::jsonb)
+  select case when not task_manager(pid) then '[]'::jsonb else coalesce(jsonb_agg(jsonb_build_object('email', e.email, 'name', coalesce(nullif(pr.name,''), ''), 'admin', e.adm, 'signedUp', pr.id is not null)
+                            order by lower(coalesce(nullif(pr.name,''), e.email))), '[]'::jsonb) end
     from (select email, bool_or(adm) adm from (
-            select email, false adm from project_members where project_id = pid
+            select email, false adm from project_members
+             where project_id = pid and exists(select 1 from jsonb_each_text(levels) where value <> 'hide')
             union all select email, true from admins) u group by email) e
     left join lateral (select id, name from profiles where email = e.email order by created_at limit 1) pr on true $$;
 
-create or replace function public.task_json(t public.tasks) returns jsonb
+drop function if exists public.task_json(public.tasks);
+drop function if exists public.task_note(uuid, text, text);
+-- a task as the app sees it; null unless the caller may see it
+create or replace function public.task_json(tid uuid) returns jsonb
 language sql stable security definer set search_path = public as $$
   select to_jsonb(t) - 'created_by' - 'updated_by'
     || jsonb_build_object(
@@ -78,11 +97,8 @@ language sql stable security definer set search_path = public as $$
       'mine', t.assignee = me_email(),
       'by_me', t.created_by = auth.uid(),
       'notes', coalesce((select jsonb_agg(jsonb_build_object('id', n.id, 'kind', n.kind, 'text', n.text, 'by', n.by_name, 'at', n.at) order by n.at)
-                           from task_notes n where n.task_id = t.id), '[]'::jsonb)) $$;
-
-create or replace function public.task_note(tid uuid, k text, txt text) returns void
-language sql security definer set search_path = public as $$
-  insert into task_notes(task_id, kind, text, by_uid, by_name) values (tid, k, left(txt, 2000), auth.uid(), my_name()) $$;
+                           from task_notes n where n.task_id = t.id), '[]'::jsonb))
+    from tasks t where t.id = tid and task_visible(t) $$;
 
 create or replace function public.task_date(v text) returns date
 language plpgsql immutable as $$
@@ -107,7 +123,7 @@ begin
     'level', lvl(pid, 'tasks'),
     'manager', mgr,
     'team', case when mgr then task_team(pid) else '[]'::jsonb end,
-    'tasks', coalesce((select jsonb_agg(task_json(t) order by t.created_at desc) from tasks t where t.project_id = pid and task_visible(t)), '[]'::jsonb));
+    'tasks', coalesce((select jsonb_agg(task_json(t.id) order by t.created_at desc) from tasks t where t.project_id = pid and task_visible(t)), '[]'::jsonb));
 end $$;
 
 -- for the bell and the Overview: open tasks assigned to me, and recent updates on tasks I assigned
@@ -150,7 +166,7 @@ begin
           case when f->>'priority' in ('Low','Normal','High','Urgent') then f->>'priority' else 'Normal' end,
           auth.uid(), my_name(), my_name(), auth.uid(), my_name())
   returning id into newid;
-  perform task_note(newid, 'assign', 'assigned to ' || task_who(a) || coalesce(', due ' || to_char(dd, 'DD Mon YYYY'), ''));
+  insert into task_notes(task_id, kind, by_uid, by_name, text) values (newid, 'assign', auth.uid(), my_name(), 'assigned to ' || task_who(a) || coalesce(', due ' || to_char(dd, 'DD Mon YYYY'), ''));
   perform log_act(pid, 'assigned task “' || left(ttl,80) || '” to ' || task_who(a) || coalesce(', due ' || to_char(dd, 'DD Mon YYYY'), ''), 'tasks');
   return newid;
 end $$;
@@ -174,10 +190,10 @@ begin
     if t.status = 'cancelled' and not mgr then raise exception 'This task was cancelled.' using errcode = '42501'; end if;
     if st = 'blocked' and trim(coalesce(f->>'status_note','')) = '' then raise exception 'Say what is blocking the task.'; end if;
     update tasks set status = st, done_at = case when st = 'done' then now() else null end where id = tid;
-    perform task_note(tid, 'status', 'marked ' || lower(stl->>st) || coalesce(': ' || nullif(trim(f->>'status_note'),''), ''));
+    insert into task_notes(task_id, kind, by_uid, by_name, text) values (tid, 'status', auth.uid(), my_name(), 'marked ' || lower(stl->>st) || coalesce(': ' || nullif(trim(f->>'status_note'),''), ''));
     perform log_act(t.project_id, 'marked task “' || left(t.title,80) || '” ' || lower(stl->>st), 'tasks');
   elsif f ? 'status_note' and trim(coalesce(f->>'status_note','')) <> '' and trim(f->>'status_note') is distinct from t.status_note then
-    perform task_note(tid, 'note', trim(f->>'status_note'));
+    insert into task_notes(task_id, kind, by_uid, by_name, text) values (tid, 'note', auth.uid(), my_name(), left(trim(f->>'status_note'),1000));
   end if;
   if f ? 'status_note' then update tasks set status_note = left(trim(coalesce(f->>'status_note','')),1000) where id = tid; end if;
 
@@ -190,7 +206,7 @@ begin
       if a <> t.assignee then
         if not exists(select 1 from jsonb_array_elements(task_team(t.project_id)) m where m->>'email' = a) then raise exception 'Pick someone from this project''s team.'; end if;
         update tasks set assignee = a, assigned_at = now(), assigned_by_name = my_name() where id = tid;
-        perform task_note(tid, 'assign', 'reassigned from ' || task_who(t.assignee) || ' to ' || task_who(a));
+        insert into task_notes(task_id, kind, by_uid, by_name, text) values (tid, 'assign', auth.uid(), my_name(), 'reassigned from ' || task_who(t.assignee) || ' to ' || task_who(a));
         perform log_act(t.project_id, 'reassigned task “' || left(t.title,80) || '” to ' || task_who(a), 'tasks');
       end if;
     end if;
@@ -198,7 +214,7 @@ begin
       dd := task_date(f->>'due_date');
       if dd is distinct from t.due_date then
         update tasks set due_date = dd where id = tid;
-        perform task_note(tid, 'edit', 'changed the deadline ' || coalesce('from ' || to_char(t.due_date, 'DD Mon YYYY') || ' ', '') || 'to ' || coalesce(to_char(dd, 'DD Mon YYYY'), 'no deadline'));
+        insert into task_notes(task_id, kind, by_uid, by_name, text) values (tid, 'edit', auth.uid(), my_name(), 'changed the deadline ' || coalesce('from ' || to_char(t.due_date, 'DD Mon YYYY') || ' ', '') || 'to ' || coalesce(to_char(dd, 'DD Mon YYYY'), 'no deadline'));
       end if;
     end if;
     if f ? 'item_id' then
@@ -213,7 +229,7 @@ begin
      where id = tid;
     if (f ? 'title' and left(trim(f->>'title'),200) is distinct from t.title) or (f ? 'details' and left(coalesce(f->>'details',''),4000) is distinct from t.details)
        or (f->>'priority' in ('Low','Normal','High','Urgent') and f->>'priority' is distinct from t.priority) then
-      perform task_note(tid, 'edit', 'edited the task' || case when f->>'priority' is distinct from t.priority and f->>'priority' in ('Low','Normal','High','Urgent') then ' (priority ' || (f->>'priority') || ')' else '' end);
+      insert into task_notes(task_id, kind, by_uid, by_name, text) values (tid, 'edit', auth.uid(), my_name(), 'edited the task' || case when f->>'priority' is distinct from t.priority and f->>'priority' in ('Low','Normal','High','Urgent') then ' (priority ' || (f->>'priority') || ')' else '' end);
     end if;
   end if;
 
@@ -229,7 +245,7 @@ begin
   if not found or not task_visible(t) then raise exception 'Task not found.'; end if;
   if not (task_manager(t.project_id) or t.assignee = me_email() or t.created_by = auth.uid()) then raise exception 'You can''t comment on this task.' using errcode = '42501'; end if;
   if trim(coalesce(txt,'')) = '' then raise exception 'Write something first.'; end if;
-  perform task_note(tid, 'note', trim(txt));
+  insert into task_notes(task_id, kind, by_uid, by_name, text) values (tid, 'note', auth.uid(), my_name(), left(trim(txt),2000));
   update tasks set updated_by = auth.uid(), updated_by_name = my_name(), updated_at = now() where id = tid;
 end $$;
 
@@ -248,16 +264,10 @@ end $$;
 -- ---------- grants (same rule as schema.sql: signed-in users call functions, never tables) ----------
 revoke all on public.tasks, public.task_notes from anon, authenticated;
 revoke all on sequence public.task_notes_id_seq from anon, authenticated;
-revoke execute on function public.clean_levels(jsonb), public.task_manager(uuid), public.task_visible(public.tasks), public.task_team(uuid),
-  public.task_json(public.tasks), public.task_note(uuid,text,text), public.task_date(text), public.task_who(text),
-  public.project_tasks(uuid), public.my_tasks(), public.add_task(uuid,jsonb), public.update_task(uuid,jsonb),
-  public.add_task_note(uuid,text), public.delete_task(uuid) from public, anon;
-grant execute on function public.clean_levels(jsonb), public.task_manager(uuid), public.task_visible(public.tasks), public.task_team(uuid),
-  public.task_json(public.tasks), public.task_note(uuid,text,text), public.task_date(text), public.task_who(text),
-  public.project_tasks(uuid), public.my_tasks(), public.add_task(uuid,jsonb), public.update_task(uuid,jsonb),
-  public.add_task_note(uuid,text), public.delete_task(uuid) to authenticated;
--- internal helpers: not callable from the website
-revoke execute on function public.task_note(uuid,text,text), public.task_json(public.tasks), public.task_visible(public.tasks), public.task_team(uuid) from authenticated;
+revoke execute on all functions in schema public from public, anon;
+grant execute on all functions in schema public to authenticated;
+-- internal helper: writing to a project's Activity log only happens inside other functions
+revoke execute on function public.log_act(uuid, text, text, uuid) from authenticated;
 
 -- ---------- starting access ----------
 -- People already on a project start at "No access" for Tasks: they see only tasks assigned to them.

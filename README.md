@@ -76,10 +76,10 @@ People not on a project's Access list can't see that project at all, even if the
 
 ## 7. Tasks (assign work with a deadline)
 
-**Switch it on once:** in Supabase, open **SQL Editor** → **New query**, paste the whole of `tasks.sql` and click **Run**. It only adds the tasks tables and functions, so it's safe on a database that's already in use, and safe to run again. Then click **↻ Refresh** in the app.
+**Switch it on once:** in Supabase, open **SQL Editor** → **New query**, paste the whole of `tasks.sql` and click **Run**. It adds the tasks tables and functions. It also updates two existing functions so access settings know about Tasks, and it blocks a database helper that could be misused from the website. It's safe on a database that's already in use, and safe to run again. Then click **↻ Refresh** in the app. (`schema.sql` already includes the same access changes, so running it again later won't undo them.)
 
 **Who can assign:** on a project's **Access** tab, the **Tasks** column decides this for each person:
-- **Can edit**: the project manager, or anyone who hands out work. They can assign tasks to anyone on the project's Access list (or any admin), and edit, reassign, cancel or delete them.
+- **Can edit**: the project manager, or anyone who hands out work. They can assign tasks to anyone on the project's Access list who can open the project (or any admin), and edit, reassign, cancel or delete them.
 - **Only see**: sees every task on the project.
 - **No access**: sees only tasks assigned to them. This is where everyone starts, including vendors.
 
