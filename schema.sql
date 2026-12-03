@@ -2,6 +2,7 @@
 -- ELV Project Tracker — Supabase schema
 -- Run this whole file once in Supabase: SQL Editor → New query → Run.
 -- Then change the admin email at the very bottom if needed.
+-- Then run tasks.sql the same way (Tasks: assign work with a deadline).
 -- All permission checks happen in this file (database side), so they
 -- hold no matter what a browser sends.
 -- =====================================================================
@@ -34,6 +35,45 @@ create table if not exists public.projects(
   created_at timestamptz not null default now(),
   created_by uuid
 );
+alter table public.projects add column if not exists bill_terms jsonb;
+
+-- live material / work requirements raised from site
+create table if not exists public.requirements(
+  id uuid primary key default gen_random_uuid(),
+  project_id uuid not null references public.projects(id) on delete cascade,
+  item_id uuid,
+  title text not null default '',
+  qty numeric,
+  unit text default '',
+  need_by text default '',
+  location text default '',
+  priority text not null default 'Normal',
+  status text not null default 'raised',
+  note text default '',
+  status_note text default '',
+  created_by uuid,
+  created_by_name text,
+  created_at timestamptz not null default now(),
+  updated_at timestamptz not null default now(),
+  updated_by uuid,
+  updated_by_name text
+);
+create index if not exists requirements_project on public.requirements(project_id);
+alter table public.requirements enable row level security;
+
+-- RA (running account) bills generated from the tracker
+create table if not exists public.ra_bills(
+  id uuid primary key default gen_random_uuid(),
+  project_id uuid not null references public.projects(id) on delete cascade,
+  no int not null,
+  bill_date text default '',
+  upto text default '',
+  data jsonb not null default '{}'::jsonb,
+  created_by_name text,
+  created_at timestamptz not null default now()
+);
+create index if not exists ra_bills_project on public.ra_bills(project_id);
+alter table public.ra_bills enable row level security;
 
 create table if not exists public.project_members(
   project_id uuid not null references public.projects(id) on delete cascade,
@@ -77,11 +117,12 @@ create table if not exists public.lots(
   deleted boolean not null default false
 );
 create index if not exists lots_project on public.lots(project_id);
+alter table public.lots add column if not exists ra_bill uuid;
 alter table public.lots drop constraint if exists lots_kind_check;
 alter table public.lots add constraint lots_kind_check check (kind in ('delivery','install','testing','commission','handover','billing'));
 -- billing stages: drawing approval, supply (material), installation, testing, commissioning, handing over
 alter table public.lots drop constraint if exists lots_bill_check;
-alter table public.lots add constraint lots_bill_check check (bill in ('drawing','material','installation','testing','commission','handover'));
+alter table public.lots add constraint lots_bill_check check (bill in ('advance','drawing','material','installation','testing','commission','handover'));
 
 create table if not exists public.changes(
   id uuid primary key default gen_random_uuid(),
@@ -177,7 +218,7 @@ language plpgsql stable security definer set search_path = public as $$
 declare c text;
 begin
   if is_admin() then return true; end if;
-  foreach c in array array['data','status','delivery','install','testing','commission','handover','billing','docs'] loop
+  foreach c in array array['data','status','delivery','install','testing','commission','handover','billing','docs','requirements','rabill','tasks'] loop
     if lvl(pid, c) <> 'hide' then return true; end if;
   end loop;
   return false;
@@ -195,7 +236,7 @@ language sql immutable as $$
     when 'testing'  then array['tested','testDate']
     when 'commission' then array['commissioned','commissionDate']
     when 'handover' then array['handedOver','handoverDate']
-    when 'billing'  then array['billDwg','billDwgDate','billMat','billMatDate','billInst','billInstDate','billTest','billTestDate','billComm','billCommDate','billHand','billHandDate']
+    when 'billing'  then array['billAdv','billAdvDate','billDwg','billDwgDate','billMat','billMatDate','billInst','billInstDate','billTest','billTestDate','billComm','billCommDate','billHand','billHandDate']
     else array[]::text[] end $$;
 
 -- fields a person may change through an update request
@@ -275,13 +316,13 @@ language plpgsql stable security definer set search_path = public as $$
 declare adm boolean := is_admin(); uid uuid := auth.uid(); lv jsonb; res jsonb;
 begin
   if not is_member(pid) then raise exception 'You don''t have access to this project.' using errcode = '42501'; end if;
-  select jsonb_object_agg(c, lvl(pid, c)) into lv from unnest(array['data','status','delivery','install','testing','commission','handover','billing','docs']) c;
+  select jsonb_object_agg(c, lvl(pid, c)) into lv from unnest(array['data','status','delivery','install','testing','commission','handover','billing','docs','requirements','rabill']) c;
   res := jsonb_build_object(
     'project', (select to_jsonb(p) - 'created_by' from projects p where id = pid),
     'admin', adm,
     'levels', lv,
     'items', coalesce((select jsonb_agg(jsonb_build_object('id', i.id, 'ord', i.ord, 'updatedAt', i.updated_at, 'updatedBy', i.updated_by_name) || mask_item(pid, i.data) order by i.ord) from items i where i.project_id = pid), '[]'::jsonb),
-    'rates', case when adm then coalesce((select jsonb_object_agg(item_id, jsonb_build_object('w', w, 'p', p)) from item_rates where project_id = pid), '{}'::jsonb) else '{}'::jsonb end,
+    'rates', case when adm or lvl(pid,'rabill') = 'edit' then coalesce((select jsonb_object_agg(item_id, jsonb_build_object('w', w, 'p', p)) from item_rates where project_id = pid), '{}'::jsonb) else '{}'::jsonb end,
     'lots', coalesce((select jsonb_agg(to_jsonb(l) - 'created_by' || jsonb_build_object('mine', l.created_by = uid) order by l.created_at)
                         from lots l where l.project_id = pid and not l.deleted and can_see(pid, l.kind)
                          and (adm or l.status = 'approved' or l.created_by = uid)), '[]'::jsonb),
@@ -290,6 +331,9 @@ begin
     'docs', coalesce((select jsonb_agg(to_jsonb(d) - 'created_by' || jsonb_build_object('mine', d.created_by = uid) order by d.created_at)
                         from documents d where d.project_id = pid and not d.deleted and doc_sec_ok(pid, d.sec)
                          and (adm or d.status = 'approved' or d.created_by = uid)), '[]'::jsonb),
+    'requirements', case when can_see(pid,'requirements') then coalesce((select jsonb_agg(to_jsonb(r) - 'created_by' - 'updated_by' || jsonb_build_object('mine', r.created_by = uid) order by r.created_at desc)
+                        from requirements r where r.project_id = pid), '[]'::jsonb) else '[]'::jsonb end,
+    'ra_bills', case when adm or lvl(pid,'rabill') in ('edit','none','request') then coalesce((select jsonb_agg(to_jsonb(b) order by b.no) from ra_bills b where b.project_id = pid), '[]'::jsonb) else '[]'::jsonb end,
     'activity', coalesce((select jsonb_agg(to_jsonb(a) order by a.at desc) from (
                           select * from activity a where a.project_id = pid and (a.cat is null or can_see(pid, a.cat)) order by a.at desc limit 300) a), '[]'::jsonb)
   );
@@ -306,7 +350,7 @@ begin
   if qty is null or qty <= 0 then raise exception 'Enter a quantity above zero.'; end if;
   st := case when l in ('admin','edit') then 'approved' else 'pending' end;
   insert into lots(project_id, item_id, kind, bill, qty, date, ref, note, status, direct, created_by, created_by_name)
-  values (pid, iid, kind, case when kind = 'billing' and bill in ('drawing','material','installation','testing','commission','handover') then bill else 'material' end, qty, left(coalesce(d,''),10), left(coalesce(ref,''),200), left(coalesce(note,''),1000), st, st = 'approved', auth.uid(), my_name())
+  values (pid, iid, kind, case when kind = 'billing' and bill in ('advance','drawing','material','installation','testing','commission','handover') then bill else 'material' end, qty, left(coalesce(d,''),10), left(coalesce(ref,''),200), left(coalesce(note,''),1000), st, st = 'approved', auth.uid(), my_name())
   returning id into newid;
   select coalesce(data->>'sr','') || ' ' || left(coalesce(data->>'desc',''),60) into lbl from items where id = iid;
   perform log_act(pid, (case when st = 'approved' then 'recorded ' else 'sent for approval: ' end) || kind || ' of ' || qty || ' for “' || trim(lbl) || '”', kind, iid);
@@ -527,8 +571,11 @@ language sql stable security definer set search_path = public as $$
 -- ---------- admin: people ----------
 create or replace function public.clean_levels(lv jsonb) returns jsonb
 language sql immutable as $$
-  select coalesce(jsonb_object_agg(c, case when lv->>c in ('edit','request','none','hide') then lv->>c else 'hide' end), '{}'::jsonb)
-  from unnest(array['data','status','delivery','install','testing','commission','handover','billing','docs']) c $$;
+  select coalesce(jsonb_object_agg(c,
+    case when c = 'tasks' and lv->>c = 'request' then 'none'   -- Tasks has no "Needs approval" option
+         when lv->>c in ('edit','request','none','hide') then lv->>c
+         else 'hide' end), '{}'::jsonb)
+  from unnest(array['data','status','delivery','install','testing','commission','handover','billing','docs','requirements','rabill','tasks']) c $$;
 
 create or replace function public.list_members(pid uuid) returns jsonb
 language plpgsql stable security definer set search_path = public as $$
@@ -597,7 +644,7 @@ begin
     raise exception 'You can''t edit this entry.' using errcode = '42501'; end if;
   if qty is null or qty <= 0 then raise exception 'Enter a quantity above zero.'; end if;
   update lots set qty = update_lot.qty, date = left(coalesce(d,''),10), ref = left(coalesce(update_lot.ref,''),200), note = left(coalesce(update_lot.note,''),1000),
-    bill = case when r.kind = 'billing' and update_lot.bill in ('drawing','material','installation','testing','commission','handover') then update_lot.bill else r.bill end
+    bill = case when r.kind = 'billing' and update_lot.bill in ('advance','drawing','material','installation','testing','commission','handover') then update_lot.bill else r.bill end
    where id = lid;
   select coalesce(data->>'sr','') || ' ' || left(coalesce(data->>'desc',''),60) into lbl from items where id = r.item_id;
   perform log_act(r.project_id, 'edited a ' || r.kind || ' entry (' || r.qty || ' → ' || update_lot.qty || ') for “' || trim(lbl) || '”', r.kind, r.item_id);
@@ -646,6 +693,100 @@ begin
   return res;
 end $$;
 
+-- ---------- site requirements ----------
+-- Can edit: raise and update any requirement · Needs approval: raise, and edit/cancel own while still "raised" · Only see: view
+create or replace function public.add_requirement(pid uuid, iid uuid, title text, qty numeric, unit text, need text, loc text, prio text, note text)
+returns jsonb language plpgsql security definer set search_path = public as $$
+declare l text := lvl(pid, 'requirements'); newid uuid;
+begin
+  if l not in ('admin','edit','request') then raise exception 'You can''t raise requirements on this project.' using errcode = '42501'; end if;
+  if coalesce(trim(title),'') = '' then raise exception 'Describe what is required.'; end if;
+  if iid is not null and not exists(select 1 from items where id = iid and project_id = pid) then iid := null; end if;
+  insert into requirements(project_id, item_id, title, qty, unit, need_by, location, priority, note, created_by, created_by_name, updated_by, updated_by_name)
+  values (pid, iid, left(trim(title),300), case when qty > 0 then qty end, left(coalesce(unit,''),30), left(coalesce(need,''),10), left(coalesce(loc,''),200),
+          case when prio in ('Normal','Urgent') then prio else 'Normal' end, left(coalesce(note,''),1000), auth.uid(), my_name(), auth.uid(), my_name())
+  returning id into newid;
+  perform log_act(pid, 'raised a site requirement: “' || left(trim(title),80) || '”' || case when qty > 0 then ' (' || qty || ' ' || coalesce(unit,'') || ')' else '' end, 'requirements', iid);
+  return jsonb_build_object('id', newid);
+end $$;
+
+create or replace function public.update_requirement(rid uuid, f jsonb)
+returns jsonb language plpgsql security definer set search_path = public as $$
+declare r requirements; l text; own boolean; st text;
+begin
+  select * into r from requirements where id = rid;
+  if not found then raise exception 'Requirement not found.'; end if;
+  l := lvl(r.project_id, 'requirements'); own := r.created_by = auth.uid();
+  st := coalesce(f->>'status', r.status);
+  if st not in ('raised','acknowledged','ordered','dispatched','fulfilled','cancelled') then raise exception 'Unknown status.'; end if;
+  if not (l in ('admin','edit') or (own and l = 'request' and r.status = 'raised' and st in ('raised','cancelled'))) then
+    raise exception 'You can''t change this requirement.' using errcode = '42501'; end if;
+  update requirements set
+    title = coalesce(left(nullif(trim(f->>'title'),''),300), title),
+    qty = case when f ? 'qty' then num_or_null(f->>'qty') else qty end,
+    unit = coalesce(left(f->>'unit',30), unit), need_by = coalesce(left(f->>'need_by',10), need_by), location = coalesce(left(f->>'location',200), location),
+    priority = case when f->>'priority' in ('Normal','Urgent') then f->>'priority' else priority end,
+    note = coalesce(left(f->>'note',1000), note), status = st, status_note = coalesce(left(f->>'status_note',500), status_note),
+    updated_at = now(), updated_by = auth.uid(), updated_by_name = my_name()
+   where id = rid;
+  perform log_act(r.project_id, case when st <> r.status then 'marked requirement “' || left(r.title,80) || '” as ' || st else 'edited requirement “' || left(r.title,80) || '”' end, 'requirements', r.item_id);
+  return jsonb_build_object('id', rid, 'status', st);
+end $$;
+
+create or replace function public.delete_requirement(rid uuid) returns void
+language plpgsql security definer set search_path = public as $$
+declare r requirements;
+begin
+  select * into r from requirements where id = rid;
+  if not found then return; end if;
+  if not (is_admin() or (r.created_by = auth.uid() and r.status = 'raised' and can_write(r.project_id,'requirements'))) then
+    raise exception 'You can''t delete this requirement.' using errcode = '42501'; end if;
+  delete from requirements where id = rid;
+  perform log_act(r.project_id, 'deleted requirement “' || left(r.title,80) || '”', 'requirements', r.item_id);
+end $$;
+
+-- ---------- RA bills: admins, and people given "RA bill: Can edit" on the Access tab (they see rates); "Only see" can view and download bills ----------
+create or replace function public.save_ra_bill(pid uuid, bill jsonb, record_lots boolean) returns jsonb
+language plpgsql security definer set search_path = public as $$
+declare bid uuid; n int; ln jsonb; cnt int := 0;
+begin
+  if lvl(pid,'rabill') not in ('admin','edit') then raise exception 'You can''t build RA bills on this project.' using errcode = '42501'; end if;
+  if not exists(select 1 from projects where id = pid) then raise exception 'Project not found.'; end if;
+  n := coalesce(nullif(bill->>'no','')::int, (select coalesce(max(no),0)+1 from ra_bills where project_id = pid));
+  if exists(select 1 from ra_bills where project_id = pid and no = n) then raise exception 'RA bill no. % already exists on this project.', n; end if;
+  insert into ra_bills(project_id, no, bill_date, upto, data, created_by_name)
+  values (pid, n, left(coalesce(bill->>'date',''),10), left(coalesce(bill->>'upto',''),10), bill - 'no', my_name()) returning id into bid;
+  if bill ? 'terms' then update projects set bill_terms = bill->'terms' where id = pid; end if;
+  if record_lots then
+    for ln in select * from jsonb_array_elements(coalesce(bill->'lines','[]'::jsonb)) loop
+      if (ln->>'qty')::numeric > 0 and exists(select 1 from items where id = (ln->>'item')::uuid and project_id = pid) then
+        insert into lots(project_id, item_id, kind, bill, qty, date, ref, note, status, direct, created_by, created_by_name, ra_bill)
+        values (pid, (ln->>'item')::uuid, 'billing', case when ln->>'stage' in ('advance','drawing','material','installation','testing','commission','handover') then ln->>'stage' else 'material' end,
+                (ln->>'qty')::numeric, left(coalesce(bill->>'date',''),10), 'RA-' || n, 'RA bill ' || n, 'approved', true, auth.uid(), my_name(), bid);
+        cnt := cnt + 1;
+      end if;
+    end loop;
+  end if;
+  perform log_act(pid, 'generated RA bill ' || n || case when record_lots then ' (' || cnt || ' billing entries recorded)' else '' end, 'billing');
+  return jsonb_build_object('id', bid, 'no', n, 'lots', cnt);
+end $$;
+
+create or replace function public.delete_ra_bill(bid uuid) returns void
+language plpgsql security definer set search_path = public as $$
+declare b ra_bills;
+begin
+  select * into b from ra_bills where id = bid;
+  if not found then return; end if;
+  if lvl(b.project_id,'rabill') not in ('admin','edit') then raise exception 'You can''t delete RA bills on this project.' using errcode = '42501'; end if;
+  update lots set status = 'removed', decided_at = now(), decided_by_name = my_name(), decision_note = 'RA bill ' || b.no || ' deleted' where ra_bill = bid and status <> 'removed';
+  delete from ra_bills where id = bid;
+  perform log_act(b.project_id, 'deleted RA bill ' || b.no || ' and its billing entries', 'billing');
+end $$;
+
+create or replace function public.set_bill_terms(pid uuid, terms jsonb) returns void
+language plpgsql security definer set search_path = public as $$
+begin if lvl(pid,'rabill') not in ('admin','edit') then raise exception 'Not allowed.' using errcode = '42501'; end if; update projects set bill_terms = terms where id = pid; end $$;
+
 -- ---------- in-app alerts ----------
 alter table public.profiles add column if not exists alerts_seen_at timestamptz;
 drop function if exists public.pending_digest();
@@ -671,13 +812,20 @@ begin
                      union select created_by_name from changes where project_id = p.id and status = 'pending'
                      union select created_by_name from documents where project_id = p.id and status = 'pending' and not deleted) w where n is not null)) x
         from projects p where p.deleted_at is null) y where (x->>'n')::int > 0), '[]'::jsonb) else '[]'::jsonb end,
+    -- people who handle site requirements (admins and "Can edit"): requirements still waiting for action
+    'reqs', coalesce((select jsonb_agg(x) from (
+        select jsonb_build_object('id', p.id, 'name', p.name, 'n', count(*), 'urgent', count(*) filter (where r.priority = 'Urgent'), 'oldest', min(r.created_at),
+                                  'new', count(*) filter (where seen is null or r.created_at > seen)) x
+          from requirements r join projects p on p.id = r.project_id and p.deleted_at is null
+         where r.status = 'raised' and (adm or lvl(p.id,'requirements') = 'edit') group by p.id, p.name) y), '[]'::jsonb),
     -- everyone: decisions on your own requests in the last 14 days
     'decided', coalesce((select jsonb_agg(d order by d->>'at' desc) from (
         select jsonb_build_object('project', r.project_id, 'pname', p.name, 'type', r.t, 'what', r.what, 'item', left(coalesce(i.data->>'desc',''),80), 'sr', coalesce(i.data->>'sr',''),
                                   'status', r.status, 'by', r.decided_by_name, 'note', r.decision_note, 'at', r.decided_at, 'new', seen is null or r.decided_at > seen) d
           from (select project_id, item_id, 'lot' t, case when kind = 'billing' then 'billing:' || bill else kind end what, status, decided_by_name, decision_note, decided_at from lots where created_by = uid and not direct and not deleted and status in ('approved','rejected','removed')
                 union all select project_id, item_id, 'change', cat, status, decided_by_name, decision_note, decided_at from changes where created_by = uid and not direct and status in ('approved','rejected')
-                union all select project_id, null, 'doc', sec, status, decided_by_name, decision_note, decided_at from documents where created_by = uid and not direct and not deleted and status in ('approved','rejected','removed')) r
+                union all select project_id, null, 'doc', sec, status, decided_by_name, decision_note, decided_at from documents where created_by = uid and not direct and not deleted and status in ('approved','rejected','removed')
+                union all select project_id, item_id, 'req', title, status, updated_by_name, status_note, updated_at from requirements where created_by = uid and updated_by is distinct from uid and status <> 'raised') r
           join projects p on p.id = r.project_id and p.deleted_at is null
           left join items i on i.id = r.item_id
          where r.decided_at > now() - interval '14 days' and is_member(r.project_id)
@@ -692,6 +840,8 @@ language sql security definer set search_path = public as $$
 revoke all on all tables in schema public from anon, authenticated;
 revoke execute on all functions in schema public from public, anon;
 grant execute on all functions in schema public to authenticated;
+-- internal helper: writing to a project's Activity log only happens inside other functions
+revoke execute on function public.log_act(uuid, text, text, uuid) from authenticated;
 
 -- ---------- file storage ----------
 insert into storage.buckets(id, name, public, file_size_limit)
@@ -707,6 +857,10 @@ create policy "docs read" on storage.objects for select to authenticated
   using (bucket_id = 'project-docs' and (public.is_admin() or public.can_read_file(name) or owner = auth.uid()));
 create policy "docs delete" on storage.objects for delete to authenticated
   using (bucket_id = 'project-docs' and (public.is_admin() or owner = auth.uid()));
+
+-- ---------- upgrade: people added before site requirements existed get the same access as their delivery access ----------
+update public.project_members set levels = levels || jsonb_build_object('requirements', coalesce(levels->'delivery','"hide"'::jsonb))
+ where not (levels ? 'requirements');
 
 -- ---------- upgrade: people added before commissioning / handing over existed get the same access as their testing access ----------
 update public.project_members set levels = levels || jsonb_build_object('commission', coalesce(levels->'testing','"hide"'::jsonb), 'handover', coalesce(levels->'testing','"hide"'::jsonb))
