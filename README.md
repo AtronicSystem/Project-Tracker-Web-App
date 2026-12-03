@@ -74,6 +74,27 @@ Then go to **Authentication → Providers → Email** and make sure **Email** is
 
 People not on a project's Access list can't see that project at all, even if they have an account. To add another full admin, use the **Admins** tab.
 
+## 7. Tasks (assign work with a deadline)
+
+**Switch it on once:** in Supabase, open **SQL Editor** → **New query**, paste the whole of `tasks.sql` and click **Run**. It only adds the tasks tables and functions, so it's safe on a database that's already in use, and safe to run again. Then click **↻ Refresh** in the app.
+
+**Who can assign:** on a project's **Access** tab, the **Tasks** column decides this for each person:
+- **Can edit**: the project manager, or anyone who hands out work. They can assign tasks to anyone on the project's Access list (or any admin), and edit, reassign, cancel or delete them.
+- **Only see**: sees every task on the project.
+- **No access**: sees only tasks assigned to them. This is where everyone starts, including vendors.
+
+Admins can always assign tasks. Whoever a task is assigned to can always see it and update it, whatever their Tasks setting.
+
+**What a task has:** a title, who it's assigned to, a deadline, priority (Low, Normal, High, Urgent), details, and an optional link to a BOQ line item. Its status is Open → In progress → Done. It can also be **Blocked**, which needs a reason, or **Cancelled** by the assigner. Every change and comment is kept in the task's **Updates** history.
+
+**Keeping track:**
+- The project's **Tasks** tab has counts (open, overdue, due in the next 7 days, done this week), filters, search and **Export Excel**.
+- Overdue tasks are marked in red.
+- **Overview** shows *My tasks* across all projects.
+- The 🔔 shows new tasks assigned to you and your overdue tasks. If you assigned a task, it also shows when the assignee updates it.
+
+Notifications are in-app only. The app doesn't send emails for tasks.
+
 ---
 
 ## How it works

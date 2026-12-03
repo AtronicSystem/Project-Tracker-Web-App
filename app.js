@@ -66,6 +66,7 @@ const CATS=[
   {k:'docs',l:'Documents',hint:'Approved drawings, TDS, approval letters, challans, RA bills, invoices and test certificates'},
   {k:'requirements',l:'Site requirements',hint:'Raise material or work needed at site, and track it until it is fulfilled'},
   {k:'rabill',l:'RA bill',hint:'Build, view and download RA bills. Can edit = build and delete bills (sees WO rates); Only see = view and download bills',noReq:1},
+  {k:'tasks',l:'Tasks',hint:'Can edit = assign tasks to anyone on the team with a deadline (project manager); Only see = see all tasks; No access = see only tasks assigned to them. Everyone can update tasks assigned to them.',noReq:1},
 ];
 const CATMAP=Object.fromEntries(CATS.map(c=>[c.k,c]));
 const CAT_FIELDS={data:FIELDS.filter(f=>f.cat==='data').map(f=>f.k),status:FIELDS.filter(f=>f.cat==='status').map(f=>f.k)};
@@ -78,7 +79,7 @@ const KIND={delivery:{tot:'dTot',date:'dDate',open:'delivered',openDate:'deliver
   handover:{tot:'hTot',date:'hDate',open:'handedOver',openDate:'handoverDate',ref:'Handover document / area',done:'Handed over'},
   billing:{ref:'Invoice / RA bill no.'}};
 const LVL_LABEL={edit:'Can edit',request:'Needs approval',none:'Only see',hide:'No access'};
-const DEFAULT_LEVELS={data:'none',status:'request',delivery:'request',install:'request',testing:'request',commission:'request',handover:'request',billing:'hide',docs:'none',requirements:'request',rabill:'hide'};
+const DEFAULT_LEVELS={data:'none',status:'request',delivery:'request',install:'request',testing:'request',commission:'request',handover:'request',billing:'hide',docs:'none',requirements:'request',rabill:'hide',tasks:'hide'};
 const DOCSECS=[{k:'drawing',l:'Approved drawings',sys:1,no:'Drawing no.',rev:1},{k:'tds',l:'Approved TDS',sys:1,no:'TDS / datasheet ref.',rev:1},{k:'letter',l:'Approval letters',no:'Letter ref. no.'},{k:'challan',l:'Delivery challans',no:'Challan / DC no.',needs:'delivery'},{k:'rabill',l:'RA bills',no:'RA bill no.',needs:'billing'},{k:'invoice',l:'Invoices',no:'Invoice no.',needs:'billing'},{k:'testcert',l:'Test certificates',sys:1,no:'Certificate / report no.',needs:'testing',dateL:'Test date',ph:'e.g. CCTV – Level 1 test report'}];
 const DOCMAP=Object.fromEntries(DOCSECS.map(d=>[d.k,d]));
 const DOC_EXT=['dwg','dxf','pdf','xls','xlsx','xlsm','csv','doc','docx','jpg','jpeg','png'];
@@ -179,7 +180,9 @@ async function loadProjects(){
 }
 async function loadPD(pid,force){
   if(!pid)return null;if(!force&&S.pd[pid]&&Date.now()-S.pd[pid]._at<60000)return S.pd[pid];
-  const d=await rpc('project_data',{pid});d._at=Date.now();d._merged=merge(d);S.pd[pid]=d;return d;
+  const [d,tk]=await Promise.all([rpc('project_data',{pid}),rpc('project_tasks',{pid}).catch(()=>null)]);
+  d.tasks=tk;if(tk&&!d.admin)d.levels={...(d.levels||{}),tasks:tk.level};
+  d._at=Date.now();d._merged=merge(d);S.pd[pid]=d;return d;
 }
 async function refresh(force=true){
   try{await loadProjects();await loadAlerts();if(S.pid&&S.view==='project')await loadPD(S.pid,force);
@@ -195,11 +198,16 @@ const agoT=t=>{const m=Math.max(0,(Date.now()-new Date(t).getTime())/6e4);return
 function alertWhat(d){if(d.type==='lot'){const [k,b]=String(d.what).split(':');return k==='billing'?billLabel(b)+' billing':(CATMAP[k]||{l:k}).l}
   if(d.type==='req')return `Requirement “${String(d.what).slice(0,60)}”`;
   if(d.type==='change')return d.what==='data'?'Item data change':'Status change';return 'Document: '+((DOCMAP[d.what]||{l:d.what}).l.replace(/s$/,''))}
-const alertCounts=()=>{const a=S.alerts||{};const p=(a.pending||[]).reduce((x,y)=>x+y.n,0);const d=(a.decided||[]).filter(x=>x.new).length;const r=(a.reqs||[]).reduce((x,y)=>x+(+y.new||0),0);return{p,d,r,all:p+d+r}};
+const alertCounts=()=>{const a=S.alerts||{};const p=(a.pending||[]).reduce((x,y)=>x+y.n,0);const d=(a.decided||[]).filter(x=>x.new).length;const r=(a.reqs||[]).reduce((x,y)=>x+(+y.new||0),0);
+  const m=S.myTasks||{};const t=(m.mine||[]).filter(x=>x.new).length+(m.updates||[]).filter(x=>x.new).length;const o=(m.mine||[]).filter(x=>!x.new&&isLate(x)).length;return{p,d,r,t,o,all:p+d+r+t+o}};
 async function loadAlerts(){let a;try{a=await rpc('my_alerts')}catch(e){return}if(!a)return;
-  const before=S.alerts?alertCounts():null;S.alerts=a;const now=alertCounts();
-  if(!before){if(now.p||now.d)setTimeout(()=>toast([now.p&&`${now.p} update request${now.p>1?'s':''} waiting for your approval`,now.d&&`${now.d} of your request${now.d>1?'s were':' was'} updated`,now.r&&`${now.r} new site requirement${now.r>1?'s':''}`].filter(Boolean).join(' · ')+' — see 🔔',7000),400)}
-  else{if(now.r>before.r){const rr=(a.reqs||[]).find(x=>+x.new);toast(`🔔 New site requirement raised${rr?' on '+rr.name:''}`,7000)}
+  const before=S.alerts?alertCounts():null;const prevT=S.myTasks;S.alerts=a;S.myTasks=await rpc('my_tasks').catch(()=>null);const now=alertCounts();
+  if(!before){if(now.p||now.d||now.r||now.t||now.o)setTimeout(()=>toast([now.p&&`${now.p} update request${now.p>1?'s':''} waiting for your approval`,now.d&&`${now.d} of your request${now.d>1?'s were':' was'} updated`,now.r&&`${now.r} new site requirement${now.r>1?'s':''}`,now.t&&`${now.t} new task update${now.t>1?'s':''}`,now.o&&`${now.o} overdue task${now.o>1?'s':''}`].filter(Boolean).join(' · ')+' — see 🔔',7000),400)}
+  else{const seenT=new Set([...((prevT||{}).mine||[]),...((prevT||{}).updates||[])].filter(x=>x.new).map(x=>x.id+(x.at||'')));
+    const nt=((S.myTasks||{}).mine||[]).find(x=>x.new&&!seenT.has(x.id));const nu=((S.myTasks||{}).updates||[]).find(x=>x.new&&!seenT.has(x.id+x.at));
+    if(nt)toast(`🔔 New task for you: “${nt.title}”${nt.due_date?' · due '+fmtDate(nt.due_date):''} (${nt.pname})`,8000);
+    else if(nu)toast(`🔔 ${nu.by||'Someone'} updated “${nu.title}”: ${TASK_ST[nu.status][1].toLowerCase()}`,8000);
+    else if(now.r>before.r){const rr=(a.reqs||[]).find(x=>+x.new);toast(`🔔 New site requirement raised${rr?' on '+rr.name:''}`,7000)}
        else if(now.p>before.p)toast(`🔔 New update request${now.p-before.p>1?'s':''} waiting for approval (${now.p} in total)`,7000);
        else if(now.d>before.d){const nd=(a.decided||[]).find(x=>x.new);toast(nd.type==='req'?`🔔 ${alertWhat(nd)} is now ${REQ_ST[nd.status][1].toLowerCase()}${nd.by?' ('+nd.by+')':''}`:`🔔 Your ${alertWhat(nd).toLowerCase()} request was ${nd.status==='approved'?'approved':'rejected'}${nd.by?' by '+nd.by:''}`,7000)}}
   document.title=(now.all?`(${now.all}) `:'')+'Atronic Project Tracker'}
@@ -207,9 +215,12 @@ function bellHTML(){const c=alertCounts();const a=S.alerts||{pending:[],decided:
   const pend=(a.pending||[]).map(p=>`<button class="arow" data-act="alertGo" data-id="${esc(p.id)}" data-t="pending"><span class="acount">${p.n}</span><span><strong>${esc(p.name)}</strong><span class="asub">from ${esc((p.people||[]).join(', ')||'team')} · oldest waiting ${agoT(p.oldest)}</span></span></button>`).join('');
   const rqs=(a.reqs||[]).map(p=>`<button class="arow ${+p.new?'anew':''}" data-act="alertGo" data-id="${esc(p.id)}" data-t="reqs"><span class="acount">${p.n}</span><span><strong>${esc(p.name)}</strong>${+p.urgent?` <span class="st bad" style="font-size:11px">${p.urgent} urgent</span>`:''}<span class="asub">site requirement${p.n>1?'s':''} waiting for action · oldest ${agoT(p.oldest)}</span></span></button>`).join('');
   const dec=(a.decided||[]).map(d=>d.type==='req'?`<button class="arow ${d.new||d._wasNew?'anew':''}" data-act="alertGo" data-id="${esc(d.project)}" data-t="reqs"><span class="aic ${d.status==='cancelled'?'bad':'ok'}">${d.status==='fulfilled'?'✓':d.status==='cancelled'?'✕':'➜'}</span><span><strong>${esc(alertWhat(d))}</strong> is now ${esc(REQ_ST[d.status][1].toLowerCase())}${d.by?' ('+esc(d.by)+')':''}<span class="asub">${esc(d.pname)}${d.note?' · “'+esc(d.note)+'”':''} · ${agoT(d.at)} ago</span></span></button>`:`<button class="arow ${d.new||d._wasNew?'anew':''}" data-act="alertGo" data-id="${esc(d.project)}" data-t="done"><span class="aic ${d.status==='approved'?'ok':'bad'}">${d.status==='approved'?'✓':'✕'}</span><span><strong>${esc(alertWhat(d))}</strong> ${d.status==='approved'?'approved':d.status==='removed'?'removed':'rejected'}${d.by?' by '+esc(d.by):''}<span class="asub">${esc(d.pname)}${d.item?' · '+esc((d.sr?d.sr+' · ':'')+d.item):''}${d.note?' · “'+esc(d.note)+'”':''} · ${agoT(d.at)} ago</span></span></button>`).join('');
+  const mt=S.myTasks||{};const tks=(mt.mine||[]).slice(0,8).map(t=>`<button class="arow ${t.new?'anew':''}" data-act="taskGo" data-id="${esc(t.project)}" data-t="${esc(t.id)}"><span class="aic ${isLate(t)?'bad':t.status==='blocked'?'bad':'ok'}">${isLate(t)?'!':t.status==='in_progress'?'➜':t.status==='blocked'?'■':'•'}</span><span><strong>${esc(t.title)}</strong>${t.new?' <span class="st info" style="font-size:11px">New</span>':''}<span class="asub">${esc(t.pname)} · ${t.due_date?(isLate(t)?`<span class="neg">overdue since ${esc(fmtDate(t.due_date))}</span>`:'due '+esc(fmtDate(t.due_date))):'no deadline'}${t.by?' · from '+esc(t.by):''}</span></span></button>`).join('')+((mt.mine||[]).length>8?`<div class="aempty">+ ${(mt.mine||[]).length-8} more on the Overview page</div>`:'');
+  const tup=(mt.updates||[]).filter(u=>u.new||u._wasNew).slice(0,6).map(u=>`<button class="arow anew" data-act="taskGo" data-id="${esc(u.project)}" data-t="${esc(u.id)}"><span class="aic ${u.status==='done'?'ok':u.status==='blocked'?'bad':'ok'}">${u.status==='done'?'✓':u.status==='blocked'?'■':'➜'}</span><span><strong>${esc(u.title)}</strong> is ${esc(TASK_ST[u.status][1].toLowerCase())}${u.by?' ('+esc(u.by)+')':''}<span class="asub">${esc(u.pname)}${u.note?' · “'+esc(u.note)+'”':''} · ${agoT(u.at)} ago</span></span></button>`).join('');
+  const tsec=`${tks?`<div class="ahd">Your tasks (${(mt.mine||[]).length})</div>${tks}`:''}${tup?`<div class="ahd">Updates on tasks you assigned</div>${tup}`:''}`;
   return `<div class="bellw"><button class="bell ${S.bellOpen?'on':''}" data-act="bell" aria-label="Alerts${c.all?': '+c.all+' new':''}" aria-expanded="${!!S.bellOpen}">${BELL}${c.all?`<span class="bbadge">${c.all>99?'99+':c.all}</span>`:''}</button>
   ${S.bellOpen?`<div class="bdrop" role="dialog" aria-label="Alerts">${adm?`<div class="ahd">Waiting for your approval${c.p?` (${c.p})`:''}</div>${pend||'<div class="aempty">Nothing waiting. 👍</div>'}`:''}${rqs?`<div class="ahd">Site requirements to act on</div>${rqs}`:''}
-    ${(adm||rqs)&&!dec?'':`<div class="ahd">${adm?'Your own requests':'Your requests'}</div>${dec||'<div class="aempty">Nothing new in the last 14 days. You’ll see here when an admin approves or rejects something you sent, or a requirement you raised moves on.</div>'}`}</div>`:''}</div>`}
+    ${tsec}${(adm||rqs||tsec)&&!dec?'':`<div class="ahd">${adm?'Your own requests':'Your requests'}</div>${dec||'<div class="aempty">Nothing new in the last 14 days. You’ll see here when an admin approves or rejects something you sent, or a requirement you raised moves on.</div>'}`}</div>`:''}</div>`}
 async function after(promise,okMsg){try{const r=await promise;if(okMsg)toast(okMsg);await refresh(true);return r}catch(e){toast(errMsg(e),6000);throw e}}
 async function purgeExpired(){try{const ids=await rpc('expired_projects');for(const pid of ids||[]){const paths=await rpc('purge_project',{pid});if(paths&&paths.length)await sb.storage.from(BUCKET).remove(paths)}if((ids||[]).length)refresh()}catch(e){}}
 
@@ -292,14 +303,14 @@ function vOverview(){
   const live=S.projects.filter(p=>!p.deleted_at);if(!live.length)return vEmpty();
   const list=live.filter(p=>!isDone(p));const doneN=live.length-list.length;
   const link=`<button class="lnk" data-act="view" data-v="projects">Projects</button>`;
-  if(!list.length)return `<h1 style="font-size:22px">Overview</h1><div class="panel muted" style="margin-top:14px">No ongoing projects. ${doneN} completed project${doneN===1?' is':'s are'} listed under ${link}.</div>`;
+  if(!list.length)return `<h1 style="font-size:22px">Overview</h1>${myTasksPanel()}<div class="panel muted" style="margin-top:14px">No ongoing projects. ${doneN} completed project${doneN===1?' is':'s are'} listed under ${link}.</div>`;
   const sums=S.sums||{};const complete=list.every(p=>sums[p.id]);
   const rows=list.map(p=>{const st=sums[p.id]||null;
     return `<tr><td><button class="lnk" style="font-size:14px;color:var(--ink)" data-act="openProject" data-id="${esc(p.id)}">${esc(p.name)}</button><div class="muted" style="font-size:12px">${st?st.n+' items':'<span class="spin"></span>'}</div></td>
     ${METRICS.map(([k,,c,cat])=>mcell(st&&st.n&&pCanView(p,cat)?st[k]:null,c)).join('')}</tr>`}).join('');
   let tot=null;if(isAdmin()&&complete&&list.length>1){const ss=list.map(p=>sums[p.id]);const n=ss.reduce((a,x)=>a+x.n,0);tot={n};METRICS.forEach(([k])=>{tot[k]=n?ss.reduce((a,x)=>a+(x[k]||0)*x.n,0)/n:0})}
   return `<h1 style="font-size:22px">Overview</h1><p class="muted" style="margin:4px 0 14px">Progress of ongoing projects. Click a project to open its tracker.${doneN?` Completed projects (${doneN}) are under ${link}.`:''}</p>
-  <div class="tbl-wrap"><table class="ovt"><thead><tr><th>Project</th>${METRICS.map(([,l,c])=>`<th><span class="key" style="background:${c}"></span> ${l}</th>`).join('')}</tr></thead>
+  ${myTasksPanel()}<div class="tbl-wrap"><table class="ovt"><thead><tr><th>Project</th>${METRICS.map(([,l,c])=>`<th><span class="key" style="background:${c}"></span> ${l}</th>`).join('')}</tr></thead>
   <tbody>${rows}</tbody>${tot?`<tfoot><tr><td><strong>All projects</strong><div class="muted" style="font-size:12px">${tot.n} items</div></td>${METRICS.map(([k,,c])=>mcell(tot[k],c)).join('')}</tr></tfoot>`:''}</table></div>
   <p class="muted" style="font-size:12.5px">Drawing and TDS approval: share of line items marked Approved (or NA). Supply, installation, testing, commissioning and handing over: quantity done against the new WO quantity, averaged across line items with each item capped at 100%.</p>`;
 }
@@ -332,17 +343,18 @@ function projOpts(){return S.projects.filter(p=>!p.deleted_at).map(x=>`<option v
 function projectBar(){
   const p=cur();const pc=isAdmin()?pendingAll().length:pendingAll().filter(r=>r.mine).length;
   const rqOpen=(PD()&&PD().requirements||[]).filter(r=>r.status==='raised').length;const rqBadge=['admin','edit'].includes(myLevel('requirements'))?rqOpen:0;
-  const tabs=[['tracker','Tracker'],...(canView('docs')?[['docs','Documents']]:[]),...(canView('requirements')?[['reqs','Site requirements']]:[]),['approvals','Pending update requests'],...(isAdmin()||canView('rabill')?[['ra','Build RA bill']]:[]),['activity','Activity'],['access','Access']];
+  const tkOpen=(TK()&&TK().tasks||[]).filter(t=>t.mine&&TASK_OPEN.includes(t.status));const tkLate=tkOpen.filter(isLate).length;
+  const tabs=[['tracker','Tracker'],...(TK()||isAdmin()?[['tasks','Tasks']]:[]),...(canView('docs')?[['docs','Documents']]:[]),...(canView('requirements')?[['reqs','Site requirements']]:[]),['approvals','Pending update requests'],...(isAdmin()||canView('rabill')?[['ra','Build RA bill']]:[]),['activity','Activity'],['access','Access']];
   return `<div class="pbar2"><div class="crumb"><button class="lnk" data-act="view" data-v="projects">Projects</button><span class="muted">›</span>
     <label class="sr" for="projSel">Project</label><select id="projSel" data-change="proj">${projOpts()}</select>
     <span class="muted" style="font-size:13px">${esc([p.client,p.location].filter(Boolean).join(', '))}</span>
     ${isAdmin()?`<button class="btn" style="margin-left:auto" data-act="editProject" data-id="${esc(p.id)}">Project details</button>`:''}</div>
-    <div class="seg ptabs" role="tablist">${tabs.map(([k,l])=>`<button role="tab" data-act="ptab" data-t="${k}" aria-pressed="${S.ptab===k}">${l}${k==='approvals'&&pc?`<span class="badge">${pc}</span>`:''}${k==='reqs'&&rqBadge?`<span class="badge ob">${rqBadge}</span>`:''}</button>`).join('')}</div></div>`;
+    <div class="seg ptabs" role="tablist">${tabs.map(([k,l])=>`<button role="tab" data-act="ptab" data-t="${k}" aria-pressed="${S.ptab===k}">${l}${k==='approvals'&&pc?`<span class="badge">${pc}</span>`:''}${k==='reqs'&&rqBadge?`<span class="badge ob">${rqBadge}</span>`:''}${k==='tasks'&&tkOpen.length?`<span class="badge ${tkLate?'':'tk-b'}" title="${tkOpen.length} open task${tkOpen.length>1?'s':''} for you${tkLate?`, ${tkLate} overdue`:''}">${tkOpen.length}</span>`:''}</button>`).join('')}</div></div>`;
 }
 function vProject(){
   if(!S.pid||!cur())return vProjects();
   if(!PD())return projectBar()+`<div class="panel muted"><span class="spin"></span> Loading project…</div>`;
-  const b=S.ptab==='reqs'&&canView('requirements')?vReqs():S.ptab==='ra'&&(isAdmin()||canView('rabill'))?vRA():S.ptab==='docs'&&canView('docs')?vDocs():S.ptab==='approvals'?vRequests():S.ptab==='activity'?vActivity():S.ptab==='access'?vAccess():vTracker();
+  const b=S.ptab==='tasks'&&(TK()||isAdmin())?vTasks():S.ptab==='reqs'&&canView('requirements')?vReqs():S.ptab==='ra'&&(isAdmin()||canView('rabill'))?vRA():S.ptab==='docs'&&canView('docs')?vDocs():S.ptab==='approvals'?vRequests():S.ptab==='activity'?vActivity():S.ptab==='access'?vAccess():vTracker();
   return projectBar()+b;
 }
 
@@ -565,6 +577,96 @@ function reqStatusModal(r){modal(`<h2>Update requirement</h2><p style="margin:0 
   <label class="wide">Note for the team (optional)<input name="status_note" value="${esc(r.status_note||'')}" placeholder="e.g. PO 1123 placed, arriving Monday"></label></form>
   <div class="row" style="justify-content:flex-end;margin-top:14px"><button class="btn" data-act="closeModal">Cancel</button><button class="btn pri" data-act="reqStatusSave" data-r="${esc(r.id)}">Save</button></div>`)}
 
+/* tasks */
+const TASK_ST={open:['warn','Open'],in_progress:['info','In progress'],blocked:['bad','Blocked'],done:['ok','Done'],cancelled:['plain','Cancelled']};
+const TASK_OPEN=['open','in_progress','blocked'];
+const PRIO_RANK={Urgent:0,High:1,Normal:2,Low:3};
+const TK=()=>(PD()&&PD().tasks)||null;
+const taskMgr=()=>!!(TK()&&TK().manager);
+const findTask=id=>((TK()&&TK().tasks)||[]).find(x=>x.id===id);
+const dayDiff=d=>Math.round((new Date(String(d).slice(0,10)+'T00:00:00')-new Date(today()+'T00:00:00'))/864e5);
+const isLate=t=>TASK_OPEN.includes(t.status)&&!!t.due_date&&t.due_date<today();
+const dueSoon=t=>TASK_OPEN.includes(t.status)&&!!t.due_date&&dayDiff(t.due_date)>=0&&dayDiff(t.due_date)<=7;
+function dueHTML(t){if(!t.due_date)return '<span class="muted">No deadline</span>';const n=dayDiff(t.due_date);const open=TASK_OPEN.includes(t.status);
+  const sub=!open?'':n<0?`<div class="mk neg">${-n} day${n===-1?'':'s'} overdue</div>`:n===0?'<div class="mk tk-soon">due today</div>':n<=2?`<div class="mk tk-soon">in ${n} day${n>1?'s':''}</div>`:`<div class="mk">in ${n} days</div>`;
+  return `<span class="${open&&n<0?'neg':''}">${esc(fmtDate(t.due_date))}</span>${sub}`}
+const taskChip=t=>`<span class="st ${(TASK_ST[t.status]||TASK_ST.open)[0]}">${(TASK_ST[t.status]||TASK_ST.open)[1]}</span>`;
+const prioChip=p=>p==='Normal'?'<span class="muted" style="font-size:12px">Normal</span>':p==='Low'?'<span class="st plain">Low</span>':`<span class="st ${p==='Urgent'?'bad':'warn'}">${esc(p)}</span>`;
+const canUpdTask=t=>taskMgr()||(t.mine&&t.status!=='cancelled');
+const canDelTask=t=>isAdmin()||(taskMgr()&&t.by_me);
+const TASK_F={open:t=>TASK_OPEN.includes(t.status),mine:t=>t.mine&&TASK_OPEN.includes(t.status),byme:t=>t.by_me&&TASK_OPEN.includes(t.status),late:isLate,week:dueSoon,done:t=>t.status==='done',cancelled:t=>t.status==='cancelled',all:()=>true};
+function taskList(){const tk=TK();const all=(tk&&tk.tasks)||[];const f=TASK_F[S.taskF]?S.taskF:'open';const who=S.taskWho||'';const q=(S.taskQ||'').trim().toLowerCase();
+  return all.filter(t=>TASK_F[f](t)&&(!who||t.assignee===who)&&(!q||[t.title,t.details,t.assignee_name,t.assignee,t.assigned_by_name,t.status_note].join(' ').toLowerCase().includes(q)))
+    .sort((a,b)=>['done','cancelled','all'].includes(f)&&!(TASK_OPEN.includes(a.status)&&TASK_OPEN.includes(b.status))?String(b.done_at||b.updated_at).localeCompare(String(a.done_at||a.updated_at))
+      :String(a.due_date||'9999').localeCompare(String(b.due_date||'9999'))||(PRIO_RANK[a.priority]-PRIO_RANK[b.priority])||String(b.created_at).localeCompare(String(a.created_at)))}
+function vTasks(){const tk=TK();
+  if(!tk)return `<div class="panel"><h2 style="margin:0 0 6px">Tasks aren’t switched on yet</h2><p class="muted" style="margin:0;max-width:80ch">${isAdmin()?'Run <code>tasks.sql</code> once in Supabase (SQL Editor → New query → paste the file → Run), then click ↻ Refresh. README.md has the steps under “Tasks”.':'Ask an admin to switch on Tasks.'}</p></div>`;
+  const all=tk.tasks||[];const mgr=tk.manager;const seeAll=['admin','edit','none'].includes(tk.level);
+  if(!S.taskF)S.taskF=seeAll?'open':'mine';const f=TASK_F[S.taskF]?S.taskF:'open';const list=taskList();
+  const n=k=>all.filter(TASK_F[k]).length;
+  const segs=[['open','Open'],['mine','Assigned to me'],...(mgr||all.some(t=>t.by_me)?[['byme','Assigned by me']]:[]),['late','Overdue'],['week','Due in 7 days'],['done','Done'],['cancelled','Cancelled'],['all','All']];
+  const people=[...new Map(all.map(t=>[t.assignee,t.assignee_name||t.assignee])).entries()].sort((a,b)=>String(a[1]).localeCompare(String(b[1])));
+  const row=t=>{const it=t.item_id&&S.M.items.find(x=>x.id===t.item_id);const id=esc(t.id);
+    const quick=t.mine&&t.status==='open'?`<button class="btn" style="padding:4px 10px;font-size:12.5px" data-act="taskQuick" data-t="${id}" data-s="in_progress">Start</button> `:t.mine&&['in_progress','blocked'].includes(t.status)?`<button class="btn ok" style="padding:4px 10px;font-size:12.5px" data-act="taskQuick" data-t="${id}" data-s="done">Mark done</button> `:'';
+    return `<tr class="${t.status==='cancelled'?'off':''} ${isLate(t)?'tk-late':''}"><td>${prioChip(t.priority)}</td>
+    <td style="text-align:left"><button class="lnk tk-title" data-act="taskView" data-t="${id}">${esc(t.title)}</button>${it?`<div class="mk">Item: <button class="lnk" style="font-size:12px" data-act="open" data-id="${esc(it.id)}">${esc(itemLabel(it))}</button></div>`:''}${t.details?`<div class="mk">${esc(t.details.slice(0,140))}${t.details.length>140?'…':''}</div>`:''}</td>
+    <td>${esc(t.assignee_name||t.assignee)}${t.mine?' <span class="lvl edit">You</span>':''}</td><td>${dueHTML(t)}</td>
+    <td>${taskChip(t)}${t.status_note?`<div class="mk">${esc(t.status_note)}</div>`:''}${t.status!=='open'&&t.updated_by_name?`<div class="mk">${esc(t.updated_by_name)}, ${fmtTime(t.updated_at)}</div>`:''}</td>
+    <td>${esc(t.assigned_by_name||'')}<div class="mk">${fmtTime(t.assigned_at)}</div></td>
+    <td style="white-space:nowrap">${quick}<button class="lnk" data-act="taskView" data-t="${id}">${canUpdTask(t)?'Update':'View'}</button>${mgr?` <button class="lnk" data-act="taskEdit" data-t="${id}">Edit</button>`:''}${canDelTask(t)?` <button class="lnk bad" data-act="taskDel" data-t="${id}">Delete</button>`:''}</td></tr>`};
+  const open=all.filter(TASK_F.open),late=open.filter(isLate),soon=open.filter(dueSoon),done7=all.filter(t=>t.status==='done'&&t.done_at&&Date.now()-new Date(t.done_at)<7*864e5);
+  const intro=mgr?'Assign work to anyone on this project’s team, with a deadline. They update progress here, and you see changes under 🔔.':seeAll?'All tasks on this project. You can update the ones assigned to you.':'Tasks assigned to you. Update the status as you go, and say what’s in the way if something is blocking you.';
+  return `<div class="row" style="margin-bottom:12px"><div><h2 style="margin:0">Tasks</h2><p class="muted" style="margin:4px 0 0;max-width:80ch">${intro}</p></div>
+    <span class="row" style="margin-left:auto"><button class="btn" data-act="taskExport">Export Excel</button>${mgr?`<button class="btn pri" data-act="taskNew">+ Assign task</button>`:''}</span></div>
+  <div class="tk-sum"><div class="kpi"><div class="kv">${open.length}</div><div class="kl">Open</div></div><div class="kpi ${late.length?'alert':''}"><div class="kv">${late.length}</div><div class="kl">Overdue</div></div><div class="kpi"><div class="kv">${soon.length}</div><div class="kl">Due in the next 7 days</div></div><div class="kpi"><div class="kv">${done7.length}</div><div class="kl">Done in the last 7 days</div></div></div>
+  <div class="row" style="margin:12px 0"><div class="seg tk-seg">${segs.map(([k,l])=>`<button data-act="taskF" data-f="${k}" aria-pressed="${f===k}">${l} (${k==='all'?all.length:n(k)})</button>`).join('')}</div>
+    <span class="row" style="margin-left:auto">${seeAll&&people.length>1?`<label class="sr" for="taskWho">Assigned to</label><select id="taskWho" data-change="taskWho" class="tk-in"><option value="">Everyone</option>${people.map(([e,nm])=>`<option value="${esc(e)}" ${e===S.taskWho?'selected':''}>${esc(nm)}</option>`).join('')}</select>`:''}
+    <input type="search" id="taskq" data-input="taskq" class="tk-in" placeholder="Search tasks" value="${esc(S.taskQ||'')}" style="min-width:200px"></span></div>
+  <div class="tbl-wrap"><table class="ttbl tkt"><thead><tr><th>Priority</th><th style="text-align:left">Task</th><th>Assigned to</th><th>Deadline</th><th>Status</th><th>Assigned by</th><th></th></tr></thead>
+  <tbody>${list.map(row).join('')||`<tr><td colspan="7" class="muted" style="padding:22px">${!all.length?(mgr?'No tasks yet. Click “+ Assign task” to give someone work with a deadline.':'No tasks for you on this project.'):'Nothing here.'}</td></tr>`}</tbody></table></div>`}
+function taskModal(t){const tk=TK();if(!tk)return;const e=t||{priority:'Normal',assignee:S.taskWho||''};const team=tk.team||[];const its=S.M.items.filter(trackable);
+  const opt=m=>`<option value="${esc(m.email)}" ${m.email===e.assignee?'selected':''}>${esc(m.name?m.name+' · '+m.email:m.email)}${m.admin?' (admin)':''}${m.signedUp?'':' (not signed up yet)'}</option>`;
+  const gone=t&&!team.some(m=>m.email===e.assignee);
+  modal(`<h2>${t?'Edit task':'Assign a task'}</h2><p class="muted" style="margin:0 0 12px">${esc(cur().name)}</p>
+  <form class="form" id="tkform" onsubmit="return false">
+  <label class="wide">Task *<input name="title" maxlength="200" value="${esc(e.title||'')}" placeholder="e.g. Finish cabling on Level 2, submit TDS for access control"></label>
+  <label class="wide">Assign to *<select name="assignee"><option value="">Choose a person</option>${team.map(opt).join('')}${gone?`<option value="${esc(e.assignee)}" selected>${esc(e.assignee_name||e.assignee)} (no longer on the team)</option>`:''}</select></label>
+  <label>Deadline<input name="due_date" id="tkdue" type="date" value="${esc(e.due_date||'')}"></label>
+  <label>Priority<select name="priority">${['Low','Normal','High','Urgent'].map(x=>`<option ${x===e.priority?'selected':''}>${x}</option>`).join('')}</select></label>
+  <div class="wide row" style="gap:6px;margin-top:-4px"><span class="muted" style="font-size:12px">Deadline:</span>${[['Today',0],['Tomorrow',1],['In 3 days',3],['In a week',7],['In 2 weeks',14]].map(([l,d])=>`<button type="button" class="btn" style="padding:2px 9px;font-size:12px" data-act="taskDue" data-n="${d}">${l}</button>`).join('')}</div>
+  <label class="wide">Line item (optional)<select name="item_id"><option value="">Not linked to a line item</option>${its.map(i=>`<option value="${esc(i.id)}" ${e.item_id===i.id?'selected':''}>${esc((i.section?i.section+' · ':'')+itemLabel(i))}</option>`).join('')}</select></label>
+  <label class="wide">Details<textarea name="details" maxlength="4000" placeholder="What needs doing, where, and anything they should know">${esc(e.details||'')}</textarea></label></form>
+  ${team.length?'':'<p class="muted" style="font-size:12.5px">No one is on this project’s Access list yet, so only admins can be picked.</p>'}
+  <div class="row" style="justify-content:flex-end;margin-top:14px"><button class="btn" data-act="closeModal">Cancel</button><button class="btn pri" data-act="taskSave" ${t?`data-t="${esc(t.id)}"`:''}>${t?'Save':'Assign task'}</button></div>`)}
+function taskView(id){const t=findTask(id);if(!t){closeModal();toast('That task is no longer available.');return}
+  const it=t.item_id&&S.M.items.find(x=>x.id===t.item_id);const mgr=taskMgr();const canNote=mgr||t.mine||t.by_me;const tid=esc(t.id);
+  const sts=Object.keys(TASK_ST).filter(k=>mgr||k!=='cancelled');
+  const hist=(t.notes||[]).slice().reverse().map(n=>`<li><div><strong>${esc(n.by||'')}</strong> ${n.kind==='note'?'wrote:':esc(n.text)}</div>${n.kind==='note'?`<div class="tk-note">${esc(n.text)}</div>`:''}<div class="when">${fmtTime(n.at)}</div></li>`).join('');
+  modal(`<h2>${esc(t.title)}</h2><div class="row" style="gap:8px;margin:2px 0 10px">${prioChip(t.priority)} ${taskChip(t)} <span class="muted" style="font-size:12.5px">${esc(cur().name)}</span></div>
+  <table class="stbl"><tbody><tr><th>Assigned to</th><td>${esc(t.assignee_name||t.assignee)}${t.mine?' <span class="lvl edit">You</span>':''}</td></tr><tr><th>Deadline</th><td>${dueHTML(t)}</td></tr>
+  <tr><th>Assigned by</th><td>${esc(t.assigned_by_name||'')} <span class="muted">· ${fmtTime(t.assigned_at)}</span></td></tr>${it?`<tr><th>Line item</th><td><button class="lnk" data-act="taskItem" data-id="${esc(it.id)}">${esc(itemLabel(it))}</button></td></tr>`:''}
+  ${t.done_at?`<tr><th>Completed</th><td>${fmtTime(t.done_at)}</td></tr>`:''}</tbody></table>
+  ${t.details?`<p class="tk-details">${esc(t.details)}</p>`:''}
+  ${canUpdTask(t)?`<form class="form" id="tsform" onsubmit="return false" style="margin-top:14px"><label>Status<select name="status">${sts.map(k=>`<option value="${k}" ${k===t.status?'selected':''}>${TASK_ST[k][1]}</option>`).join('')}</select></label>
+    <label>Status note<input name="status_note" maxlength="1000" placeholder="${esc(t.status_note||'Needed for Blocked, e.g. waiting for scissor lift')}"></label></form>
+    <div class="row" style="justify-content:flex-end;margin-top:8px"><button class="btn pri" data-act="taskStatusSave" data-t="${tid}">Save status</button></div>`:t.status==='cancelled'&&t.mine?'<p class="muted">This task was cancelled.</p>':''}
+  <h3 style="margin:16px 0 6px;font-size:14px">Updates</h3>
+  ${canNote?`<div class="row" style="gap:6px;flex-wrap:nowrap"><label class="sr" for="tknote">Add an update</label><input id="tknote" class="tk-in" maxlength="2000" placeholder="Add an update or ask a question" style="flex:1;min-width:0"><button class="btn" data-act="taskNote" data-t="${tid}">Post</button></div>`:''}
+  <ul class="log" style="margin-top:6px">${hist||'<li class="muted">No updates yet.</li>'}</ul>
+  <div class="row" style="justify-content:flex-end;margin-top:14px">${mgr?`<button class="btn" data-act="taskEdit" data-t="${tid}">Edit task</button>`:''}${canDelTask(t)?`<button class="btn danger" data-act="taskDel" data-t="${tid}">Delete</button>`:''}<button class="btn" data-act="closeModal">Close</button></div>`)}
+function tasksExport(){const list=taskList();if(!list.length){toast('Nothing to export in this view.');return}
+  const rows=[['Task','Details','Assigned to','Email','Deadline','Days overdue','Priority','Status','Status note','Line item','Assigned by','Assigned on','Last updated by','Last updated on','Completed on','Updates'],
+    ...list.map(t=>{const it=t.item_id&&S.M.items.find(x=>x.id===t.item_id);return [t.title,t.details,t.assignee_name||t.assignee,t.assignee,t.due_date||'',isLate(t)?-dayDiff(t.due_date):'',t.priority,TASK_ST[t.status][1],t.status_note,it?itemLabel(it):'',t.assigned_by_name,String(t.assigned_at).slice(0,10),t.updated_by_name,String(t.updated_at).slice(0,10),t.done_at?String(t.done_at).slice(0,10):'',
+      (t.notes||[]).filter(n=>n.kind==='note').map(n=>`${String(n.at).slice(0,10)} ${n.by}: ${n.text}`).join('\n')]})];
+  const lbl={open:'Open',mine:'Mine',byme:'Assigned by me',late:'Overdue',week:'Due this week',done:'Done',cancelled:'Cancelled',all:'All'}[S.taskF]||'Open';
+  saveBook([[`Tasks (${lbl})`.slice(0,31),rows,[{wch:36},{wch:36},{wch:18},{wch:24},{wch:11},{wch:8},{wch:9},{wch:11},{wch:28},{wch:36},{wch:18},{wch:11},{wch:18},{wch:11},{wch:11},{wch:50}]]],`Tasks_${lbl.replace(/\s+/g,'_')}_${String(cur().name).replace(/[^\w-]+/g,'_')}_${today()}.xlsx`)}
+// overview + bell: my open tasks across all projects
+function myTasksPanel(){const m=(S.myTasks&&S.myTasks.mine)||[];if(!m.length)return '';const late=m.filter(isLate).length;
+  return `<h2 style="font-size:16px;margin:0 0 8px">My tasks <span class="muted" style="font-weight:600">(${m.length} open${late?`, <span class="neg">${late} overdue</span>`:''})</span></h2>
+  <div class="tbl-wrap" style="margin-bottom:20px"><table class="ttbl tkt"><thead><tr><th>Priority</th><th style="text-align:left">Task</th><th>Deadline</th><th>Status</th></tr></thead><tbody>
+  ${m.slice(0,12).map(t=>`<tr class="${isLate(t)?'tk-late':''}"><td>${prioChip(t.priority)}</td><td style="text-align:left"><button class="lnk tk-title" data-act="taskGo" data-id="${esc(t.project)}" data-t="${esc(t.id)}">${esc(t.title)}</button>${t.new?' <span class="st info">New</span>':''}<div class="mk">${esc(t.pname)}${t.by?' · from '+esc(t.by):''}</div></td><td>${dueHTML(t)}</td><td>${taskChip(t)}</td></tr>`).join('')}</tbody></table></div>
+  ${m.length>12?`<p class="muted" style="margin:-12px 0 18px;font-size:12.5px">Showing the 12 most urgent. Open a project’s Tasks tab to see the rest.</p>`:''}`}
+
 /* activity */
 function vActivity(){const a=PD().activity||[];
   return `<h2 style="margin:0">Activity</h2><p class="muted" style="margin:4px 0 14px">Everything recorded on this project (latest 300).</p>
@@ -591,10 +693,10 @@ function addPersonModal(){
   <label class="wide">Start with<select name="preset"><option value="site">Site team — records delivery to handing over (needs approval)</option><option value="view">View only — sees progress, no billing</option><option value="billing">Billing — records billing and builds RA bills</option><option value="vendor">Vendor — sends deliveries for approval, sees drawings & TDS</option></select></label></form>
   <p class="muted" style="font-size:12.5px">You can fine-tune each area in the table afterwards.</p>
   <div class="row" style="justify-content:flex-end;margin-top:14px"><button class="btn" data-act="closeModal">Cancel</button><button class="btn pri" data-act="doAddPerson">Add person</button></div>`)}
-const PRESETS={site:{data:'none',status:'request',delivery:'request',install:'request',testing:'request',commission:'request',handover:'request',billing:'hide',docs:'request',requirements:'request',rabill:'hide'},
-  view:{data:'none',status:'none',delivery:'none',install:'none',testing:'none',commission:'none',handover:'none',billing:'hide',docs:'none',requirements:'none',rabill:'hide'},
-  billing:{data:'none',status:'hide',delivery:'none',install:'hide',testing:'hide',commission:'hide',handover:'hide',billing:'edit',docs:'request',requirements:'hide',rabill:'edit'},
-  vendor:{data:'none',status:'none',delivery:'request',install:'none',testing:'none',commission:'none',handover:'none',billing:'hide',docs:'none',requirements:'none',rabill:'hide'}};
+const PRESETS={site:{data:'none',status:'request',delivery:'request',install:'request',testing:'request',commission:'request',handover:'request',billing:'hide',docs:'request',requirements:'request',rabill:'hide',tasks:'none'},
+  view:{data:'none',status:'none',delivery:'none',install:'none',testing:'none',commission:'none',handover:'none',billing:'hide',docs:'none',requirements:'none',rabill:'hide',tasks:'none'},
+  billing:{data:'none',status:'hide',delivery:'none',install:'hide',testing:'hide',commission:'hide',handover:'hide',billing:'edit',docs:'request',requirements:'hide',rabill:'edit',tasks:'hide'},
+  vendor:{data:'none',status:'none',delivery:'request',install:'none',testing:'none',commission:'none',handover:'none',billing:'hide',docs:'none',requirements:'none',rabill:'hide',tasks:'hide'}};
 
 /* admins */
 function vAdmins(){const a=S.admins;
@@ -1077,14 +1179,33 @@ async function doUpdate(btn){const plan=S._upd;if(!plan)return;const withOpen=!!
   S._upd=null;closeModal();toast([`${up} updated`,`${add} added`,err&&`${err} failed: ${last}`].filter(Boolean).join(' · '),8000);await refresh(true)}
 
 /* ---------- navigation ---------- */
-async function goProject(pid,tab){if(pid!==S.pid){S.asEmail='';S.sel=new Set()}S.pid=pid;lsSet('pid',pid);S.view='project';S.ptab=tab||S.ptab;S.members=null;lsSet('view','project');lsSet('ptab',S.ptab);render();window.scrollTo(0,0);
+async function goProject(pid,tab){if(pid!==S.pid){S.asEmail='';S.sel=new Set();S.taskWho=''}S.pid=pid;lsSet('pid',pid);S.view='project';S.ptab=tab||S.ptab;S.members=null;lsSet('view','project');lsSet('ptab',S.ptab);render();window.scrollTo(0,0);
   try{await loadPD(pid,true);if(S.ptab==='access'&&isAdmin())S.members=await rpc('list_members',{pid})}catch(e){toast(errMsg(e),6000)}render()}
 
 /* ---------- actions ---------- */
 const ACT={
   authMode:t=>{S.auth=t.dataset.m;S.authMsg='';render()},
   refresh:()=>{toast('Refreshing…',1500);refresh(true)},
-  bell:async()=>{S.bellOpen=!S.bellOpen;const a=S.alerts||{};if(S.bellOpen&&((a.decided||[]).some(x=>x.new)||(a.reqs||[]).some(x=>+x.new))){(a.decided||[]).forEach(x=>{if(x.new){x._wasNew=true;x.new=false}});(a.reqs||[]).forEach(x=>{x.new=0});rpc('mark_alerts_seen').catch(()=>{});document.title=(alertCounts().all?`(${alertCounts().all}) `:'')+'Atronic Project Tracker'}render()},
+  bell:async()=>{S.bellOpen=!S.bellOpen;const a=S.alerts||{};const mt=S.myTasks||{};if(S.bellOpen&&((a.decided||[]).some(x=>x.new)||(a.reqs||[]).some(x=>+x.new)||[...(mt.mine||[]),...(mt.updates||[])].some(x=>x.new))){(a.decided||[]).forEach(x=>{if(x.new){x._wasNew=true;x.new=false}});[...(mt.mine||[]),...(mt.updates||[])].forEach(x=>{if(x.new){x._wasNew=true;x.new=false}});(a.reqs||[]).forEach(x=>{x.new=0});rpc('mark_alerts_seen').catch(()=>{});document.title=(alertCounts().all?`(${alertCounts().all}) `:'')+'Atronic Project Tracker'}render()},
+  taskGo:async t=>{S.bellOpen=false;S.taskF='mine';S.taskWho='';const id=t.dataset.t;await goProject(t.dataset.id,'tasks');if(findTask(id))taskView(id)},
+  taskF:t=>{S.taskF=t.dataset.f;render()},
+  taskNew:()=>taskModal(null),
+  taskEdit:t=>{const x=findTask(t.dataset.t);if(x)taskModal(x)},
+  taskView:t=>taskView(t.dataset.t),
+  taskItem:t=>{closeModal();openItem(t.dataset.id)},
+  taskExport:()=>tasksExport(),
+  taskDue:t=>{const d=new Date();d.setDate(d.getDate()+(+t.dataset.n||0));const el=$('#tkdue');if(el)el.value=new Date(d-d.getTimezoneOffset()*6e4).toISOString().slice(0,10)},
+  taskSave:async t=>{const v=Object.fromEntries(new FormData($('#tkform')));v.title=String(v.title||'').trim();if(!v.title){toast('Give the task a title.');return}if(!v.assignee){toast('Choose who should do it.');return}
+    const who=((TK().team||[]).find(m=>m.email===v.assignee)||{}).name||v.assignee;t.disabled=true;
+    try{if(t.dataset.t)await rpc('update_task',{tid:t.dataset.t,f:v});else await rpc('add_task',{pid:S.pid,f:v});closeModal();toast(t.dataset.t?'Task saved.':`Task assigned to ${who}.`);await refresh(true)}catch(e){t.disabled=false;toast(errMsg(e),6000)}},
+  taskStatusSave:async t=>{const x=findTask(t.dataset.t);if(!x)return;const v=Object.fromEntries(new FormData($('#tsform')));v.status_note=String(v.status_note||'').trim();
+    if(v.status==='blocked'&&!v.status_note&&!(x.status==='blocked'&&x.status_note)){toast('Say what is blocking the task.');return}
+    const f={status:v.status};if(v.status_note||v.status!==x.status)f.status_note=v.status_note||(v.status==='blocked'&&x.status==='blocked'?x.status_note:'');
+    if(f.status===x.status&&!('status_note' in f)){toast('Nothing changed.');return}
+    t.disabled=true;try{await rpc('update_task',{tid:x.id,f});toast(f.status==='done'&&x.status!=='done'?'Marked done. 👍':'Task updated.');await refresh(true);taskView(x.id)}catch(e){t.disabled=false;toast(errMsg(e),6000)}},
+  taskQuick:async t=>{t.disabled=true;await after(rpc('update_task',{tid:t.dataset.t,f:{status:t.dataset.s,status_note:''}}),t.dataset.s==='done'?'Marked done. 👍':'Task started.').catch(()=>{t.disabled=false})},
+  taskNote:async t=>{const el=$('#tknote');const txt=el&&el.value.trim();if(!txt){el&&el.focus();return}t.disabled=true;try{await rpc('add_task_note',{tid:t.dataset.t,txt});await refresh(true);taskView(t.dataset.t);toast('Update posted.')}catch(e){t.disabled=false;toast(errMsg(e))}},
+  taskDel:async t=>{const x=findTask(t.dataset.t);if(!x||!await askConfirm(`Delete the task “${x.title}”? Its updates are deleted too. This cannot be undone.`,'Delete task',true))return;closeModal();await after(rpc('delete_task',{tid:x.id}),'Task deleted.').catch(()=>{})},
   alertGo:t=>{S.bellOpen=false;if(t.dataset.t==='reqs'){S.reqF='open';goProject(t.dataset.id,'reqs');return}S.reqTab=t.dataset.t==='done'?'done':'pending';goProject(t.dataset.id,'approvals')},
   umenu:()=>$('#udrop').classList.toggle('open'),
   signOut:async()=>{await sb.auth.signOut()},
@@ -1184,16 +1305,17 @@ document.addEventListener('submit',e=>{const k=e.target.dataset.submit;if(!k)ret
   if(k==='addAdmin'){const em=String(new FormData(e.target).get('email')||'').trim();rpc('add_admin',{em}).then(async()=>{e.target.reset();S.admins=await rpc('list_admins');toast('Admin added.');render()}).catch(err=>toast(errMsg(err)));return}
   authSubmit(k,e.target)});
 document.addEventListener('keydown',e=>{if(e.key==='Escape'){if($('#cfm.open'))return;if($('#modal').classList.contains('open'))closeModal();else if($('#drawer').classList.contains('open'))closeDrawer();return}
+  if(e.key==='Enter'&&e.target.id==='tknote'){e.preventDefault();const b=$('#modal [data-act="taskNote"]');if(b&&!b.disabled)ACT.taskNote(b);return}
   if(e.key==='Enter'&&e.target.matches('tr[data-act],li[data-act]')){e.preventDefault();ACT[e.target.dataset.act](e.target)}});
 document.addEventListener('change',async e=>{const k=e.target.dataset&&e.target.dataset.change;if(!k)return;
-  if(k==='proj')goProject(e.target.value);else if(k==='asWho'){S.asEmail=e.target.value;render()}else if(k==='rqItem'){const it=S.M.items.find(x=>x.id===e.target.value);const f=$('#rqform');if(it&&f){const E=f.elements;if(!E.title.value)E.title.value=String(it.desc||'').replace(/\s+/g,' ').slice(0,120);if(!E.unit.value)E.unit.value=it.unit||''}}else if(k==='sec'){S.sec=e.target.value;render()}else if(k==='st'){S.st=e.target.value;render()}else if(k==='flag'){S.flag=e.target.checked;render()}
+  if(k==='proj')goProject(e.target.value);else if(k==='asWho'){S.asEmail=e.target.value;render()}else if(k==='taskWho'){S.taskWho=e.target.value;render()}else if(k==='rqItem'){const it=S.M.items.find(x=>x.id===e.target.value);const f=$('#rqform');if(it&&f){const E=f.elements;if(!E.title.value)E.title.value=String(it.desc||'').replace(/\s+/g,' ').slice(0,120);if(!E.unit.value)E.unit.value=it.unit||''}}else if(k==='sec'){S.sec=e.target.value;render()}else if(k==='st'){S.st=e.target.value;render()}else if(k==='flag'){S.flag=e.target.checked;render()}
   else if(k==='perm'){const m=(S.members||[]).find(x=>x.email===e.target.dataset.e);if(!m)return;const lv={...(m.levels||{}),[e.target.dataset.c]:e.target.value};e.target.disabled=true;
     try{await rpc('set_member',{pid:S.pid,em:m.email,lv});m.levels=lv;toast('Access updated.')}catch(err){toast(errMsg(err))}e.target.disabled=false}
   else if(k==='importFile'&&e.target.files[0])importFile(e.target.files[0]);
   else if(k==='updateFile'&&e.target.files[0])updateFromFile(e.target.files[0])});
 document.addEventListener('input',e=>{if(e.target.dataset&&e.target.dataset.ra!=null&&S._ra){const E=S._ra.edit[+e.target.dataset.ra];if(E){const st=raStage(S._ra,E);const it=S._ra.secs[E.si].items[E.ii];st.qty=Math.max(0,num(e.target.value)||0);const a=$('#ra_a'+e.target.dataset.ra);if(a)a.textContent=rupees(st.qty*it.rate*st.pct/100);const f=raForm();S._ra.gst=f.gst;S._ra.ret=f.ret;$('#raTot').innerHTML=raTotHTML(raTotals(S._ra))}return}
   if(e.target.dataset&&e.target.dataset.input==='raterm'){raTermSum();if(S._ra&&$('#raTot')){const f=raForm();S._ra.gst=f.gst;S._ra.ret=f.ret;$('#raTot').innerHTML=raTotHTML(raTotals(S._ra))}return}
-  if(e.target.dataset&&e.target.dataset.po!=null&&S._poDraft){const p=S._poDraft[+e.target.dataset.po];if(p)p[e.target.dataset.f]=e.target.value;return}const k=e.target.dataset&&e.target.dataset.input;if(k==='docq'){S.docQ=e.target.value;render()}else if(k==='reqq'){S.reqQ=e.target.value;render()}else if(k==='q'){S.q=e.target.value;render()}});
+  if(e.target.dataset&&e.target.dataset.po!=null&&S._poDraft){const p=S._poDraft[+e.target.dataset.po];if(p)p[e.target.dataset.f]=e.target.value;return}const k=e.target.dataset&&e.target.dataset.input;if(k==='docq'){S.docQ=e.target.value;render()}else if(k==='reqq'){S.reqQ=e.target.value;render()}else if(k==='taskq'){S.taskQ=e.target.value;render()}else if(k==='q'){S.q=e.target.value;render()}});
 window.addEventListener('focus',()=>{if(S.auth==='app'&&Date.now()-(S._lastFocus||0)>60000){S._lastFocus=Date.now();refresh(true)}});
 setInterval(()=>{if(S.auth==='app'&&document.visibilityState==='visible')loadAlerts().then(()=>{const b=$('.bellw');if(b&&!S.bellOpen)b.outerHTML=bellHTML()})},60000);
 setInterval(()=>{if(S.auth==='app'&&document.visibilityState==='visible'&&!$('#drawer').classList.contains('open')&&!$('#modal').classList.contains('open'))refresh(true)},120000);
