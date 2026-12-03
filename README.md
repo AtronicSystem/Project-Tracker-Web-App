@@ -3,14 +3,12 @@
 This is a real web app with its own login. Staff and outside vendors sign in with an email and password and see only the projects and areas you allow them. All data lives in your own Supabase database, and every permission is checked inside the database, not just in the browser.
 
 ```
-public/            the website (upload this to Vercel)
-  index.html
-  app.js
-  config.js        ← you edit this one file
-  atronic-logo.png, atronic-wordmark.png, favicon.svg  (branding)
-supabase/
-  schema.sql       ← run this once in Supabase
-test/              automated tests (not needed to run the app)
+index.html         the website (Vercel serves these files from the repo root)
+app.js
+config.js          ← you edit this one file
+vercel.json        Vercel settings (clean URLs, caching, security headers)
+atronic-logo.png, atronic-wordmark.png, favicon.svg  (branding)
+schema.sql         ← run this once in Supabase
 ```
 
 Setup takes about 15 minutes. Both services have free plans that are enough for this.
@@ -21,7 +19,7 @@ Setup takes about 15 minutes. Both services have free plans that are enough for 
 
 1. Go to **supabase.com** → sign up → **New project**. Pick a name (e.g. `atronic-tracker`), set a database password (save it somewhere), and choose the **Mumbai (ap-south-1)** region.
 2. Wait for the project to finish setting up, about 2 minutes.
-3. Open **SQL Editor** → **New query**. Paste the whole of `supabase/schema.sql` and click **Run**. It should say *Success*.
+3. Open **SQL Editor** → **New query**. Paste the whole of `schema.sql` and click **Run**. It should say *Success*.
    - The last lines of the file make **tarun@atronic.co.in** the first admin. To use a different email, change it in the file before running.
 4. Open **Project Settings → API** (in newer dashboards: **Project Settings → Data API** and **API Keys**). Copy these two values:
    - **Project URL**, which looks like `https://abcdxyz.supabase.co`
@@ -29,7 +27,7 @@ Setup takes about 15 minutes. Both services have free plans that are enough for 
 
 ## 2. Fill in config.js
 
-Open `public/config.js` and paste in the two values:
+Open `config.js` and paste in the two values:
 
 ```js
 window.TRACKER_CONFIG = {
@@ -44,11 +42,11 @@ The anon key is meant to be public, so it's safe in the website. It can only cal
 ## 3. Put the website online (Vercel)
 
 **Easiest option (no software to install):**
-1. Go to **github.com** → sign up → **New repository** (e.g. `atronic-tracker`, set to *Private*) → **uploading an existing file** → drag in the **contents of the `public` folder** (`index.html`, `app.js`, `config.js`, `vercel.json`, the two logo `.png` files and `favicon.svg`) → **Commit changes**.
+1. Go to **github.com** → sign up → **New repository** (e.g. `atronic-tracker`, set to *Private*) → **uploading an existing file** → drag in **all the files from this repository** (`index.html`, `app.js`, `config.js`, `vercel.json`, `schema.sql`, the two logo `.png` files and `favicon.svg`) → **Commit changes**.
 2. Go to **vercel.com** → **Continue with GitHub** → **Add New… → Project** → import `atronic-tracker`. Leave Framework as **Other** and don't set a build command → **Deploy**.
 3. You'll get an address like `https://atronic-tracker.vercel.app`. When you later edit a file on GitHub, Vercel updates the site automatically.
 
-**From a terminal:** `cd public && npx vercel --prod`.
+**From a terminal:** run `npx vercel --prod` from the repository folder.
 
 ## 4. Connect login to your website address
 
@@ -83,13 +81,3 @@ People not on a project's Access list can't see that project at all, even if the
 - **Documents** (drawings, TDS, approval letters, challans, RA bills) are stored privately in Supabase Storage, up to 50 MB per file. Challans need Delivery access and RA bills need Billing access.
 - **Deleted projects** stay in *Recently deleted* for 7 days. After that, they're removed permanently the next time an admin opens the app.
 - **Backups:** Supabase's free plan doesn't include automatic backups. Use **Export Excel** regularly, or upgrade to Pro for daily backups.
-
-## Running the tests (optional, for developers)
-
-```
-cd test && npm install
-node sqltest.js          # database permission tests (~54 checks)
-node e2e/run.js          # full browser test: admin, vendor, site engineer, stranger
-```
-
-The browser test runs the real `app.js` against the real `schema.sql` (in PGlite). It replaces only the login and file-storage transport with a local stand-in.
